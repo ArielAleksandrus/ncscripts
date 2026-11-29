@@ -264,3 +264,21 @@ registra o evento em `POST /companies/commerce_type_change` (NOTAS-V2 do ncommer
 - R20: atualizador (Linux e Windows) copia o banco também sem o container da api (liga só o mysql se estiver parado) e
   guarda sempre a primeira cópia da série de tentativas (`backups/.serie`, Windows `.serie-<rótulo>`) além das 3 mais
   novas; a série termina quando a atualização dá certo (ou fica em teste).
+
+## Troca de computador (branch `troca-pc`, 2026-11-29)
+
+Contrato: `~/Codigos/NCommerce/TROCA-PC-CONTRATO.md`. O resgate (`POST /install/redeem`) pode trazer
+`backup_passwords` (6 primeiros caracteres de tokens anteriores da empresa). O zip de backup (do mestre, de
+`--backup`/`-Backup` ou arrastado) abre com o token atual e, se nao abrir, com cada senha da lista, na ordem.
+Resposta sem a lista (mestre antigo) = so o token, como antes. Formato do backup e backup.sh sem mudanca.
+- Linux: `zip_password_for` tenta as senhas com `UNZIP="-Psenha" unzip -tqq` (a senha vai pelo ambiente, nao
+  pela linha de comando do ps; "-P" grudado tambem serve para senha que comeca com "-"). A restauracao usa a
+  senha que abriu. Lista filtrada para `[A-Za-z0-9_-]{1,64}`; limpa no fim junto com o token.
+- Windows: `Get-BackupZipPasswords` + `Find-BackupZipPassword` na lib (conferencia ZipCrypto com cada senha);
+  `Get-BackupZipProblem` aceita a lista como 3o parametro. A abertura no container (`Expand-BackupInApi`) manda
+  as senhas pela entrada do `docker compose exec` (`Invoke-ComposeExecInput`) e o sh do container passa ao
+  unzip por `UNZIP`. Antes, o `unzip -P` mostrava a senha na linha de comando do docker.exe.
+- Testes novos: grupo `senhas` em tests/suite.sh (knob `backup_passwords` no mestre de mentira; unzip espiao que
+  confere que nenhuma senha aparece na linha de comando) e Pester em lib/installer.Tests.ps1.
+  Rodada: Linux 449 + guarda 31, 0 erradas; Windows: analise 0 problemas, Pester 123, 0 falhas.
+  Nao rodado num Windows nem num Ubuntu de verdade.
