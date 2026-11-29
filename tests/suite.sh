@@ -706,6 +706,72 @@ EOS
   rm -rf /tmp/fakecurl
 fi
 
+# ------------------------------------------- senhas de backups anteriores
+
+if want senhas; then
+  # unzip que anota a linha de comando: nenhuma senha pode aparecer nela (ps).
+  mkdir -p /tmp/spyunzip
+  cat > /tmp/spyunzip/unzip <<'EOS'
+#!/bin/sh
+echo "unzip $*" >> /tmp/unzip-args.log
+exec /usr/bin/unzip "$@"
+EOS
+  chmod +x /tmp/spyunzip/unzip
+
+  t "senhas: backup do mestre feito com um token anterior abre pela lista"
+  reset_all; code_file; rm -f /tmp/unzip-args.log
+  make_backup /fake/master-backup.zip BACKUP-PC-VELHO velho1
+  knob backup_passwords '["tok123", "velho1", "antig2"]'
+  PATH="/tmp/spyunzip:$PATH" run_installer
+  check "sai com 0" [ "$RC" = "0" ] && out_has "INSTALACAO CONCLUIDA COM SUCESSO"
+  check "banco e o do backup antigo" grep -q 'BACKUP-PC-VELHO' /fake/state/db_import.sql
+  check "senhas fora do log" bash -c '! grep -rq "velho1\|antig2\|tok123" ~/ncommerce-logs/'
+  check "senhas fora da linha de comando do unzip" bash -c '[ -s /tmp/unzip-args.log ] && ! grep -q "velho1\|antig2\|tok123" /tmp/unzip-args.log'
+
+  t "senhas: --backup com senha antiga abre pela lista"
+  reset_all; code_file; knob no_backup; rm -f /tmp/unzip-args.log
+  make_backup "/tmp/zip antigo.zip" BACKUP-AVULSO-VELHO antig2
+  knob backup_passwords '["tok123", "velho1", "antig2"]'
+  PATH="/tmp/spyunzip:$PATH" run_installer --backup "/tmp/zip antigo.zip"
+  check "sai com 0" [ "$RC" = "0" ]
+  check "backup avulso antigo restaurado" grep -q 'BACKUP-AVULSO-VELHO' /fake/state/db_import.sql
+  check "senhas fora da linha de comando do unzip" bash -c '! grep -q "velho1\|antig2\|tok123" /tmp/unzip-args.log'
+
+  t "senhas: zip que nao abre com nenhuma da a mensagem de sempre"
+  reset_all; code_file; knob no_backup
+  make_backup "/tmp/zip outro.zip" BACKUP-OUTRA outra9
+  knob backup_passwords '["tok123", "velho1"]'
+  run_installer --backup "/tmp/zip outro.zip"
+  check "falha" [ "$RC" != "0" ]
+  check "mensagem de hoje" out_has "nao abre com o token desta empresa (lojateste)"
+  check "nada restaurado" [ "$(imports)" = "0" ]
+
+  t "senhas: backup do mestre que nao abre com nenhuma e recusado"
+  reset_all; code_file
+  make_backup /fake/master-backup.zip BACKUP-OUTRA outra9
+  knob backup_passwords '["tok123", "velho1"]'
+  run_installer
+  check "falha" [ "$RC" != "0" ] && out_has "o backup baixado do servidor esta danificado"
+  check "nada restaurado" [ "$(imports)" = "0" ]
+
+  t "senhas: mestre antigo (sem backup_passwords) so tenta o token"
+  reset_all; code_file; knob no_backup
+  make_backup "/tmp/zip antigo.zip" BACKUP-AVULSO-VELHO velho1
+  run_installer --backup "/tmp/zip antigo.zip"
+  check "senha antiga nao abre sem a lista" [ "$RC" != "0" ] && out_has "nao abre com o token desta empresa"
+  make_backup "/tmp/zip atual.zip" BACKUP-ATUAL
+  run_installer --backup "/tmp/zip atual.zip"
+  check "o do token atual abre como hoje" [ "$RC" = "0" ] && grep -q 'BACKUP-ATUAL' /fake/state/db_import.sql
+
+  t "senhas: lista com lixo e ignorada sem quebrar"
+  reset_all; code_file
+  make_backup /fake/master-backup.zip BACKUP-PC-VELHO velho1
+  knob backup_passwords '[null, 5, "com espaco", "", "velho1"]'
+  run_installer
+  check "sai com 0 e restaura" [ "$RC" = "0" ] && grep -q 'BACKUP-PC-VELHO' /fake/state/db_import.sql
+  rm -rf /tmp/spyunzip /tmp/unzip-args.log /tmp/zip*.zip
+fi
+
 # ------------------------------------------------- volta ao estado anterior
 
 if want volta; then

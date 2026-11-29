@@ -46,9 +46,9 @@ knob() { printf '%s\n' "${2:-1}" > "/fake/knobs/$1"; }
 unknob() { rm -f "/fake/knobs/$1"; }
 code_file() { printf '%s\n' "${1:-GOODCODE}" > "$SRC/codigo-instalacao.txt"; }
 
-# make_backup ARQUIVO [marca]: zip de backup da loja de teste (senha tok123).
+# make_backup ARQUIVO [marca] [senha]: zip de backup da loja de teste (senha tok123).
 make_backup() {
-  local dest="$1" mark="${2:-BACKUP-A}" w
+  local dest="$1" mark="${2:-BACKUP-A}" pass="${3:-tok123}" w
   w="$(mktemp -d)"
   ( cd "$w"
     printf -- '-- %s\nCREATE TABLE t (id int);\n' "$mark" > backup.sql
@@ -58,7 +58,7 @@ make_backup() {
     zip -qr docs.zip business_docs
     zip -qr nfce.zip essentials
     head -c 300000 /dev/urandom > enchimento.bin
-    zip -q --password tok123 ncommerce.zip backup.sql docs.zip nfce.zip enchimento.bin )
+    zip -q --password "$pass" ncommerce.zip backup.sql docs.zip nfce.zip enchimento.bin )
   mv "$w/ncommerce.zip" "$dest"
   rm -rf "$w"
 }

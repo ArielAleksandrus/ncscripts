@@ -114,9 +114,13 @@ class Master(Quiet):
                 code = None
             if code != "GOODCODE":
                 return self.send(404, '{"errors":["Codigo invalido ou expirado."]}')
-            return self.send(200, json.dumps({
-                "token": TOKEN, "company": "lojateste", "registry": "127.0.0.1:5050",
-                "anydesk_password": "segredo-anydesk"}))
+            grant = {"token": TOKEN, "company": "lojateste", "registry": "127.0.0.1:5050",
+                     "anydesk_password": "segredo-anydesk"}
+            # backup_passwords: lista JSON do knob (mestre com troca de computador).
+            # Sem o knob, a resposta e a do mestre antigo (sem a chave).
+            if knob("backup_passwords") is not None:
+                grant["backup_passwords"] = json.loads(knob("backup_passwords"))
+            return self.send(200, json.dumps(grant))
         self.send(404, "{}")
 
 

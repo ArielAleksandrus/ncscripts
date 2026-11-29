@@ -90,6 +90,10 @@ ROLLBACK_WAIT_S="${NCOMMERCE_ROLLBACK_WAIT_S:-180}"
 APT_UPDATED=0
 CODE=""
 NCOMMERCE_TOKEN=""
+# Senhas de backups antigos (6 primeiros caracteres de tokens anteriores) que o
+# mestre manda no resgate. Nunca vao para o log nem para a linha de comando.
+BACKUP_PASSWORDS=()
+ZIP_PASS=""
 COMPANY_NAME=""
 REGISTRY_FROM_MASTER=""
 ANYDESK_PASSWORD=""
@@ -754,7 +758,7 @@ redeem() {
       ;;
   esac
   grant="$(python3 - "$body" <<'PY'
-import json, sys
+import json, re, sys
 try:
     d = json.load(open(sys.argv[1]))
 except Exception:
@@ -763,7 +767,12 @@ def text(key):
     v = d.get(key) or ""
     return v if isinstance(v, str) and "\n" not in v else ""
 token = text("token") or text("ncommerce_token")
+# backup_passwords (mestre com troca de computador): uma por linha, a partir da 5a.
+pw = d.get("backup_passwords")
+pw = [p for p in pw if isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", p)] if isinstance(pw, list) else []
 sys.stdout.write("%s\n%s\n%s\n%s" % (token, text("company"), text("registry"), text("anydesk_password")))
+for p in pw:
+    sys.stdout.write("\n" + p)
 PY
 )" || grant=""
   rm -f "$body"
@@ -771,6 +780,11 @@ PY
   COMPANY_NAME="$(printf '%s\n' "$grant" | sed -n '2p')"
   REGISTRY_FROM_MASTER="$(printf '%s\n' "$grant" | sed -n '3p')"
   ANYDESK_PASSWORD="$(printf '%s\n' "$grant" | sed -n '4p')"
+  BACKUP_PASSWORDS=()
+  local pw
+  while IFS= read -r pw; do
+    [ -n "$pw" ] && BACKUP_PASSWORDS+=("$pw")
+  done < <(printf '%s\n' "$grant" | sed -n '5,$p')
   if [ -z "${NCOMMERCE_TOKEN}" ] || [ -z "${COMPANY_NAME}" ]; then
     echo "A resposta do servidor veio incompleta (sem o token ou sem o nome da empresa)."
     return 2
@@ -795,11 +809,30 @@ sys.stdout.write(p)
 ' "$1"
 }
 
+# Senha que abre o zip de backup: os 6 primeiros caracteres do token atual e,
+# depois, cada senha de backup_passwords (backup feito com um token anterior, de
+# antes de uma troca de computador), na ordem. Fica em ZIP_PASS; 1 = nenhuma abre.
+# A senha vai ao unzip pela variavel UNZIP (ambiente), nao pela linha de comando
+# (que aparece no ps); "-Psenha" junto funciona ate com senha que comeca com "-".
+zip_password_for() {
+  local zip="$1" p
+  ZIP_PASS=""
+  for p in "${NCOMMERCE_TOKEN:0:6}" "${BACKUP_PASSWORDS[@]}"; do
+    [ -n "$p" ] || continue
+    if UNZIP="-P$p" unzip -tqq "$zip" >/dev/null 2>&1 < /dev/null; then
+      ZIP_PASS="$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Um zip de backup do NCommerce desta empresa: criptografado com os 6 primeiros
-# caracteres do token (o backup.sh grava assim), abre com eles e traz o backup.sql.
+# caracteres do token (o backup.sh grava assim) ou de um token anterior da
+# empresa (backup_passwords), abre com eles e traz o backup.sql.
 # Escreve o motivo quando o zip nao serve; nada quando serve.
 backup_zip_problem() {
-  local zip="$1" pass="${NCOMMERCE_TOKEN:0:6}"
+  local zip="$1"
   if [ ! -f "$zip" ]; then
     echo "Nao achei o arquivo ${zip}."
   elif [ ! -r "$zip" ]; then
@@ -810,7 +843,7 @@ backup_zip_problem() {
     echo "${zip} nao e um backup do NCommerce: falta o backup.sql."
   elif unzip -tqq -P "nao-e-a-senha-$$" "$zip" >/dev/null 2>&1; then
     echo "${zip} nao esta criptografado. Backup do NCommerce sempre vem com senha."
-  elif ! unzip -tqq -P "$pass" "$zip" >/dev/null 2>&1; then
+  elif ! zip_password_for "$zip"; then
     echo "${zip} nao abre com o token desta empresa${COMPANY_NAME:+ (${COMPANY_NAME})}: e backup de outra empresa ou esta corrompido."
   fi
 }
@@ -1458,7 +1491,7 @@ download_backup() {
       echo "Esta empresa nao tem backup no servidor. A instalacao segue com a loja vazia."
       return 0
     fi
-    if [ -s "$part" ] && unzip -tqq -P "${NCOMMERCE_TOKEN:0:6}" "$part" >/dev/null 2>&1; then
+    if [ -s "$part" ] && zip_password_for "$part"; then
       sudo install -m 600 -o "$(id -u)" -g "$(id -g)" "$part" "$dest.novo"
       sudo mv -f "$dest.novo" "$dest"
       rm -f "$part"
@@ -1519,7 +1552,7 @@ restore_printers() {
 }
 
 restore_backup_into_docker() {
-  local zip="$INSTALL_DIR/ncommerce.zip" work pass marker part saved_dump
+  local zip="$INSTALL_DIR/ncommerce.zip" work marker part saved_dump
   marker="$INSTALL_DIR/.backup-restored"
   if [ -f "$marker" ]; then
     echo "O backup ja foi restaurado numa execucao anterior."
@@ -1528,13 +1561,12 @@ restore_backup_into_docker() {
   if [ ! -s "$zip" ]; then
     return 0
   fi
-  pass="${NCOMMERCE_TOKEN:0:6}"
   # A pasta com o banco aberto (sem senha) fica dentro de $WORK, que some ao
   # sair, com erro ou nao.
   work="$WORK/restore"
   rm -rf "$work"
   mkdir -p "$work"
-  if ! unzip -P "$pass" -o "$zip" -d "$work" >"$WORK/unzip.log" 2>&1; then
+  if ! zip_password_for "$zip" || ! UNZIP="-P$ZIP_PASS" unzip -o "$zip" -d "$work" >"$WORK/unzip.log" 2>&1 < /dev/null; then
     fail "nao consegui abrir o backup (${zip}). A senha sao os 6 primeiros caracteres do token." \
       "rode o instalador de novo. Se repetir, chame o suporte NCommerce."
   fi
@@ -1887,6 +1919,8 @@ state_done ligar
 step 9 "Dados da loja"
 load_store_data
 NCOMMERCE_TOKEN=""
+BACKUP_PASSWORDS=()
+ZIP_PASS=""
 state_done dados
 
 step 10 "Conferencia final"
