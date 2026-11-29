@@ -60,6 +60,9 @@ $script:NcStepTotal = 10
 $script:Verdict = ""
 $script:Mode = "instalacao"
 $script:StoreAlreadyLive = $false
+# Senhas de backups feitos com tokens anteriores (backup_passwords do resgate).
+# Nunca vao para o log nem para a linha de comando.
+$script:BackupPasswords = @()
 $script:Lock = $null
 
 # ============================================================ fim e falha
@@ -383,6 +386,13 @@ function Get-InstallGrant([string]$Code) {
         if (-not $grant.token -or -not $grant.company) {
             Say "A resposta do servidor veio incompleta (sem o token ou sem o nome da empresa)."
             return "sem-resposta"
+        }
+        # Mestre com troca de computador: senhas dos backups de tokens anteriores.
+        # Mestre antigo nao manda: so o token abre o backup, como antes.
+        $script:BackupPasswords = @()
+        if ($grant.PSObject.Properties["backup_passwords"]) {
+            $script:BackupPasswords = @(Get-BackupZipPasswords "" @($grant.backup_passwords | ForEach-Object { if ($_ -is [string]) { $_ } }))
+            $grant.PSObject.Properties.Remove("backup_passwords")
         }
         return $grant
     } finally {
@@ -981,7 +991,7 @@ function Start-DockerDesktop {
 function Select-BackupZip([string]$Token) {
     if ($Backup) {
         $path = ConvertFrom-DroppedPath $Backup
-        $problem = Get-BackupZipProblem $path $Token
+        $problem = Get-BackupZipProblem $path $Token $script:BackupPasswords
         if ($problem) { Fail $problem "confira o arquivo de backup e abra de novo com -Backup C:\caminho\do\arquivo.zip." }
         $full = (Resolve-Path -LiteralPath $path).Path
         Say "Backup avulso valido: $full."
@@ -993,7 +1003,7 @@ function Select-BackupZip([string]$Token) {
         Say "Backup: o guardado no servidor (escolhido antes)."
         return ""
     }
-    if ($saved -and -not (Get-BackupZipProblem $saved $Token)) {
+    if ($saved -and -not (Get-BackupZipProblem $saved $Token $script:BackupPasswords)) {
         Say "Backup avulso (escolhido antes): $saved."
         return $saved
     }
@@ -1007,7 +1017,7 @@ function Select-BackupZip([string]$Token) {
             Set-NcState "backup_escolha" "servidor"
             return ""
         }
-        $problem = Get-BackupZipProblem $path $Token
+        $problem = Get-BackupZipProblem $path $Token $script:BackupPasswords
         if (-not $problem) {
             $full = (Resolve-Path -LiteralPath $path).Path
             Say "Backup avulso valido: $full."
@@ -1335,7 +1345,7 @@ function Save-CompanyBackup([string]$Code, [string]$Token) {
             Fail "nao consegui baixar o backup da loja (HTTP $http)." `
                 "confira a internet e abra o instalador de novo. O download continua de onde parou."
         }
-        if ((Test-Path -LiteralPath $part) -and -not (Get-BackupZipProblem $part $Token)) {
+        if ((Test-Path -LiteralPath $part) -and -not (Get-BackupZipProblem $part $Token $script:BackupPasswords)) {
             Copy-FileAtomic $part $dest | Out-Null
             Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
             Say "Backup baixado e conferido."
@@ -1376,6 +1386,19 @@ function Restore-BackupPlugins {
     Invoke-ComposeExec exec -T api rm -rf /tmp/ncommerce-plugins | Out-Null
 }
 
+# Abre /tmp/ncommerce.zip em /tmp/ncommerce-restore no container da api, com a
+# primeira senha da lista que abre (token atual, depois backup_passwords). As
+# senhas vao pela entrada do comando, uma por linha, e chegam ao unzip pela
+# variavel UNZIP: nada delas na linha de comando (lista de processos) nem no log.
+function Expand-BackupInApi([string[]]$Passwords) {
+    $unzip = 'while IFS= read -r p; do [ -n "$p" ] || continue; ' +
+        'if UNZIP=-P$p unzip -tqq /tmp/ncommerce.zip >/dev/null 2>&1 </dev/null; then ' +
+        'UNZIP=-P$p exec unzip -o /tmp/ncommerce.zip -d /tmp/ncommerce-restore </dev/null; fi; done; exit 82'
+    $text = (@($Passwords) -join "`n") + "`n"
+    Invoke-ComposeExecInput $text @("exec", "-T", "api", "sh", "-c", $unzip) | Out-Null
+    return [int]$LASTEXITCODE
+}
+
 function Restore-CompanyBackup([string]$Token, [string]$ChosenZip) {
     $zip = Join-Path $InstallDir "ncommerce.zip"
     $marker = Join-Path $InstallDir ".backup-restored"
@@ -1385,7 +1408,7 @@ function Restore-CompanyBackup([string]$Token, [string]$ChosenZip) {
     }
     if (-not (Test-Path -LiteralPath $zip)) { return }
     if ($Token.Length -lt 6) { Fail "o token desta empresa e curto demais para abrir o backup." "chame o suporte NCommerce." }
-    $pass = $Token.Substring(0, 6)
+    $passwords = @(Get-BackupZipPasswords $Token $script:BackupPasswords)
     if ($script:StoreAlreadyLive) {
         if (-not (Save-DatabaseDump "antes-de-restaurar")) {
             Fail "nao consegui guardar uma copia do banco atual antes de restaurar o backup por cima." `
@@ -1440,8 +1463,7 @@ rm -rf /tmp/ncommerce.zip /tmp/ncommerce-restore /tmp/ncommerce-restore.sh
     $code = Invoke-Compose -Arguments @("cp", $zip, "api:/tmp/ncommerce.zip") -Quiet
     if ($code -eq 0) {
         $stage = "abrir o backup (a senha sao os 6 primeiros caracteres do token)"
-        Invoke-ComposeExec exec -T api unzip -P $pass -o /tmp/ncommerce.zip -d /tmp/ncommerce-restore | Out-Null
-        $code = $LASTEXITCODE
+        $code = Expand-BackupInApi $passwords
     }
     if ($code -eq 0) {
         $stage = "copiar o roteiro de restauracao"
@@ -1803,6 +1825,7 @@ try {
     Step 9 "Dados da loja"
     Import-StoreData $grant $backupZip
     $grant = $null
+    $script:BackupPasswords = @()
     Set-NcStepDone "dados"
 
     Step 10 "Conferencia final"

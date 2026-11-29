@@ -414,12 +414,39 @@ function Test-ZipCryptoPassword([byte[]]$Header, [string]$Password, [byte]$Check
     return ($last -eq $Check)
 }
 
+# Senhas que podem abrir um zip de backup, na ordem: os 6 primeiros caracteres
+# do token atual e depois as de backup_passwords que o mestre manda no resgate
+# (tokens anteriores da empresa, de antes de uma troca de computador). Sem
+# repeticao; o que nao parece senha de backup fica de fora. Nunca vao para o log.
+function Get-BackupZipPasswords([string]$Token, [string[]]$Extra = @()) {
+    $list = New-Object System.Collections.Generic.List[string]
+    if ($Token.Length -ge 6) { $list.Add($Token.Substring(0, 6)) }
+    foreach ($p in @($Extra)) {
+        $p = "$p"
+        if ($p -cmatch '^[A-Za-z0-9_-]{1,64}$' -and -not $list.Contains($p)) { $list.Add($p) }
+    }
+    return $list.ToArray()
+}
+
 # Um zip de backup do NCommerce desta empresa: traz o backup.sql, criptografado
 # (o backup.sh grava com zip --password) e com a senha dos 6 primeiros
-# caracteres do token. Devolve o motivo quando nao serve; vazio quando serve.
+# caracteres do token, ou de um token anterior (Extra = backup_passwords).
+# Devolve o motivo quando nao serve; vazio quando serve.
 # Um zip cortado no meio (download ou copia interrompida) nao tem o indice do
 # fim do arquivo e cai em "nao e um arquivo zip".
-function Get-BackupZipProblem([string]$Zip, [string]$Token) {
+function Get-BackupZipProblem([string]$Zip, [string]$Token, [string[]]$Extra = @()) {
+    return (Find-BackupZipPassword $Zip @(Get-BackupZipPasswords $Token $Extra)).Problem
+}
+
+# A senha da lista que abre o zip: @{ Problem = ""; Password = "..." } quando
+# serve, @{ Problem = "motivo"; Password = "" } quando nao.
+function Find-BackupZipPassword([string]$Zip, [string[]]$Passwords) {
+    $r = @{ Problem = ""; Password = "" }
+    $r.Problem = Read-BackupZipPassword $Zip @($Passwords) $r
+    return $r
+}
+
+function Read-BackupZipPassword([string]$Zip, [string[]]$Passwords, [hashtable]$Result) {
     if (-not (Test-Path -LiteralPath $Zip -PathType Leaf)) { return "Nao achei o arquivo $Zip." }
     $fs = $null
     try {
@@ -458,20 +485,28 @@ function Get-BackupZipProblem([string]$Zip, [string]$Token) {
         }
         if (-not $found) { return "$Zip nao e um backup do NCommerce: falta o backup.sql." }
         if (($found.Flags -band 1) -eq 0) { return "$Zip nao esta criptografado. Backup do NCommerce sempre vem com senha." }
-        if ($Token.Length -lt 6) { return "Token curto demais para conferir o backup." }
+        $Passwords = @($Passwords | Where-Object { $_ })
+        if ($Passwords.Count -eq 0) { return "Token curto demais para conferir o backup." }
         # Cada entrada cifrada confere 1 byte: juntas, uma senha errada quase nunca passa.
+        $headers = @()
         foreach ($entry in $encrypted) {
             $fs.Seek($entry.Offset, [System.IO.SeekOrigin]::Begin) | Out-Null
             $lh = $br.ReadBytes(30)
             if ($lh.Length -lt 30 -or [BitConverter]::ToUInt32($lh, 0) -ne 0x04034b50) { return "$Zip esta corrompido." }
             $fs.Seek([BitConverter]::ToUInt16($lh, 26) + [BitConverter]::ToUInt16($lh, 28), [System.IO.SeekOrigin]::Current) | Out-Null
             $encHeader = $br.ReadBytes(12)
+            if ($encHeader.Length -lt 12) { return "$Zip esta corrompido." }
             if ($entry.Flags -band 8) { [byte]$check = ($entry.Time -shr 8) -band 0xFF } else { [byte]$check = ($entry.Crc -shr 24) -band 0xFF }
-            if (-not (Test-ZipCryptoPassword $encHeader $Token.Substring(0, 6) $check)) {
-                return "$Zip nao abre com o token desta empresa: e backup de outra empresa ou esta corrompido."
-            }
+            $headers += , @($encHeader, $check)
         }
-        return ""
+        foreach ($pass in $Passwords) {
+            $opens = $true
+            foreach ($h in $headers) {
+                if (-not (Test-ZipCryptoPassword $h[0] $pass $h[1])) { $opens = $false; break }
+            }
+            if ($opens) { $Result.Password = $pass; return "" }
+        }
+        return "$Zip nao abre com o token desta empresa: e backup de outra empresa ou esta corrompido."
     } catch {
         return "Nao consegui ler ${Zip}: $($_.Exception.Message)"
     } finally {
@@ -536,6 +571,12 @@ function Restore-NcConsole {
 # docker compose exec, com o console aberto, espera EOF no stdin e nao volta.
 function Invoke-ComposeExec {
     param([Parameter(ValueFromRemainingArguments = $true)][string[]]$ArgList)
+    return (Invoke-ComposeExecInput "" $ArgList)
+}
+
+# Igual ao Invoke-ComposeExec, com InputText na entrada do comando: e por ai
+# que vai o que nao pode aparecer na linha de comando (senhas).
+function Invoke-ComposeExecInput([string]$InputText, [string[]]$ArgList) {
     $parts = foreach ($a in $ArgList) {
         if ($a -match '[\s"]') { '"' + ($a.Replace('"', '\"')) + '"' } else { $a }
     }
@@ -548,6 +589,7 @@ function Invoke-ComposeExec {
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($InputText) { $proc.StandardInput.Write($InputText) }
     $proc.StandardInput.Close()
     $out = $proc.StandardOutput.ReadToEnd()
     $proc.WaitForExit()

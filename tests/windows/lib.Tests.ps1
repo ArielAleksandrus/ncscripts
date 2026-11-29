@@ -233,6 +233,32 @@ Describe "zip de backup" {
     It "recusa arquivo que nao existe" {
         Get-BackupZipProblem "$d/nada.zip" "tok123XYZ" | Should -Match "Nao achei"
     }
+    It "zip com senha antiga abre pela lista (backup_passwords)" {
+        $zip = New-BackupZip $d "velho1"
+        Get-BackupZipProblem $zip "tok123XYZ" @("tok123", "antig2", "velho1") | Should -Be ""
+        $r = Find-BackupZipPassword $zip @(Get-BackupZipPasswords "tok123XYZ" @("tok123", "antig2", "velho1"))
+        $r.Password | Should -BeExactly "velho1"
+        $r.Problem | Should -Be ""
+    }
+    It "o token atual vem antes da lista" {
+        $zip = New-BackupZip $d "tok123"
+        (Find-BackupZipPassword $zip @(Get-BackupZipPasswords "tok123XYZ" @("velho1"))).Password | Should -BeExactly "tok123"
+    }
+    It "zip que nao abre com nenhuma da a mensagem de sempre" {
+        $zip = New-BackupZip $d "outra1"
+        Get-BackupZipProblem $zip "tok123XYZ" @("tok123", "velho1") | Should -Match "nao abre com o token desta empresa: e backup de outra empresa"
+        (Find-BackupZipPassword $zip @(Get-BackupZipPasswords "tok123XYZ" @("velho1"))).Password | Should -Be ""
+    }
+    It "mestre antigo (sem a lista): senha antiga nao abre" {
+        $zip = New-BackupZip $d "velho1"
+        Get-BackupZipProblem $zip "tok123XYZ" | Should -Match "outra empresa"
+    }
+    It "lista de senhas: token primeiro, sem repetir, sem lixo" {
+        $l = @(Get-BackupZipPasswords "tok123XYZ" @("tok123", "", "com espaco", "velho1", "velho1", "a-b_C9"))
+        ($l -join ",") | Should -BeExactly "tok123,velho1,a-b_C9"
+        @(Get-BackupZipPasswords "" @()).Count | Should -Be 0
+        @(Get-BackupZipPasswords "tok123XYZ").Count | Should -Be 1
+    }
 }
 
 Describe "caminho arrastado para a janela" {

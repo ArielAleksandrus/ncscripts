@@ -116,6 +116,56 @@ Describe "codigo de instalacao" {
     }
 }
 
+Describe "senhas de backups anteriores (backup_passwords)" {
+    BeforeEach {
+        Reset-Store
+        $script:BackupPasswords = @()
+        Remove-Item /fake/master-backup.zip, /tmp/ncommerce.zip, /tmp/ncommerce-restore -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    It "resgate com a lista guarda as senhas (fora do objeto do grant)" {
+        Set-Knob "backup_passwords" '["tok123", "velho1", 5, null, "antig2"]'
+        $g = Get-InstallGrant "GOODCODE"
+        $g.token | Should -Be "tok123456789"
+        ($script:BackupPasswords -join ",") | Should -BeExactly "tok123,velho1,antig2"
+        $g.PSObject.Properties["backup_passwords"] | Should -BeNullOrEmpty
+    }
+    It "resgate de mestre antigo (sem a lista): nenhuma senha extra" {
+        $script:BackupPasswords = @("sobra1")
+        $g = Get-InstallGrant "GOODCODE"
+        $g.token | Should -Be "tok123456789"
+        @($script:BackupPasswords).Count | Should -Be 0
+    }
+    It "backup do servidor com senha antiga abre pela lista" {
+        New-BackupZip "/fake/master-backup.zip" "velho1"
+        $script:BackupPasswords = @("tok123", "velho1")
+        Save-CompanyBackup "GOODCODE" "tok123456789"
+        Test-Path "$InstallDir/ncommerce.zip" | Should -BeTrue
+    }
+    It "backup do servidor com senha antiga, sem a lista: recusado como hoje" {
+        New-BackupZip "/fake/master-backup.zip" "velho1"
+        { Save-CompanyBackup "GOODCODE" "tok123456789" } | Should -Throw "*danificado*"
+    }
+    It "zip avulso com senha antiga e aceito pela lista" {
+        New-BackupZip "/tmp/avulso.zip" "antig2"
+        $script:BackupPasswords = @("velho1", "antig2")
+        $script:NcStateFile = "$DataDir/instalacao.estado"
+        $Backup = "/tmp/avulso.zip"
+        Select-BackupZip "tok123456789" | Should -Be "/tmp/avulso.zip"
+    }
+    It "abre no container com a senha da lista, sem senha na linha de comando" {
+        New-BackupZip "/tmp/ncommerce.zip" "velho1"
+        Expand-BackupInApi @("tok123", "velho1") | Should -Be 0
+        Test-Path "/tmp/ncommerce-restore/backup.sql" | Should -BeTrue
+        (Get-Calls) | Should -Match "exec -T api sh -c"
+        (Get-Calls) | Should -Not -Match "velho1|tok123"
+    }
+    It "nenhuma senha abre no container: falha" {
+        New-BackupZip "/tmp/ncommerce.zip" "outra1"
+        Expand-BackupInApi @("tok123", "velho1") | Should -Not -Be 0
+        Test-Path "/tmp/ncommerce-restore/backup.sql" | Should -BeFalse
+    }
+}
+
 Describe "backup do servidor" {
     BeforeEach { Reset-Store; Remove-Item /fake/master-backup.zip -Force -ErrorAction SilentlyContinue }
     It "baixa e confere" {
