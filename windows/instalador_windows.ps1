@@ -444,6 +444,23 @@ function Get-SignedInstaller([string]$Url, [string]$Name, [string]$SignerPattern
     return $null
 }
 
+# Roda um programa com tempo maximo. Devolve o codigo de saida, ou $null se ele nao abriu
+# ou estourou o tempo (ai e encerrado). Espera so o proprio programa: o -Wait do
+# Start-Process espera tambem os filhos, e um que fique aberto prende a instalacao.
+function Invoke-WithTimeout([string]$Exe, [string]$Arguments, [int]$Seconds) {
+    try {
+        $proc = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -WindowStyle Hidden -ErrorAction Stop
+        # Sem guardar o Handle, o PowerShell 5.1 perde o ExitCode.
+        $null = $proc.Handle
+        if ($proc.WaitForExit($Seconds * 1000)) { return $proc.ExitCode }
+        Write-NcLog "$Exe passou de $Seconds s e foi encerrado."
+        try { $proc.Kill() } catch { }
+    } catch {
+        Write-NcLog "${Exe}: $($_.Exception.Message)"
+    }
+    return $null
+}
+
 # O token fica em /env/.env.production, no volume da API. Da para ler isso
 # enquanto o Rails ainda roda db:prepare e a porta 3000 nao responde.
 function Test-TokenOnVolume([int]$Tries = 15) {
@@ -751,6 +768,12 @@ function Set-StoreNetworkPrivate {
     }
 }
 
+# O MSI instala em Arquivos de Programas; o recurso do Windows, em System32.
+function Get-SshdExe {
+    return @("$env:ProgramFiles\OpenSSH\sshd.exe", "$env:Windir\System32\OpenSSH\sshd.exe") |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+
 # Sessao pelo tunel fica em silencio num comando longo. Sem probe o NAT
 # derruba o TCP. Probe a cada 30s: a sessao viva nao expira; 3 falhas
 # seguidas (~90s sem resposta) desconectam.
@@ -777,7 +800,12 @@ function Set-SshClientAlive {
     }
     # O anterior fica em sshd_config.bak; a troca e de uma vez.
     Write-FileAtomic $config $updated -Backup
-    $sshd = Join-Path $env:Windir "System32\OpenSSH\sshd.exe"
+    $sshd = Get-SshdExe
+    if (-not $sshd) {
+        Write-FileAtomic $config $raw
+        Say "Nao achei o sshd.exe. Sem keepalive no SSH."
+        return
+    }
     $ErrorActionPreference = "Continue"
     & $sshd -t *> $null
     $testCode = $LASTEXITCODE
@@ -796,25 +824,41 @@ function Set-SshClientAlive {
     Say "SSH sonda o cliente a cada 30s. Sessao viva nao cai por silencio."
 }
 
+function Test-SshdService {
+    return [bool](Get-Service -Name sshd -ErrorAction SilentlyContinue)
+}
+
+# O Add-WindowsCapability baixa pelo Windows Update e, com ele ocupado ou quebrado, fica
+# parado para sempre em "Operation Running" (aconteceu em dois PCs, dez/2026). Por isso o
+# MSI oficial da Microsoft vem primeiro, e o recurso do Windows so depois, com tempo maximo.
+function Install-OpenSshServer {
+    if (Test-SshdService) { return $true }
+    $setup = Get-SignedInstaller "https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64-v10.4.0.0.msi" "OpenSSH-Win64.msi" "O=Microsoft Corporation"
+    if ($setup) {
+        $code = Invoke-WithTimeout "msiexec.exe" "/i `"$setup`" ADDLOCAL=Server /qn /norestart" 300
+        Write-NcLog "MSI do OpenSSH saiu com codigo $code."
+        if (Test-SshdService) { return $true }
+    }
+    Say "Tentando pelo Windows Update (no maximo 10 minutos)..."
+    $command = "Get-WindowsCapability -Online -Name OpenSSH.Server* | Add-WindowsCapability -Online"
+    $code = Invoke-WithTimeout "powershell.exe" "-NoProfile -NonInteractive -Command `"$command`"" 600
+    Write-NcLog "OpenSSH pelo Windows Update saiu com codigo $code."
+    return (Test-SshdService)
+}
+
 # Nada aqui para a instalacao: o SSH e do suporte, e a loja funciona sem ele.
 function Enable-OpenSshServer {
     Say "Abrindo o SSH na porta 22..."
     try {
-        $cap = Get-WindowsCapability -Online -ErrorAction Stop |
-            Where-Object { $_.Name -like "OpenSSH.Server*" } |
-            Select-Object -First 1
-        if (-not $cap) {
-            Warn "este Windows nao oferece o servidor OpenSSH. O suporte fica sem acesso por SSH."
+        if (-not (Install-OpenSshServer)) {
+            Warn "nao consegui instalar o servidor OpenSSH. O suporte fica sem acesso por SSH."
             return
-        }
-        if ($cap.State -ne "Installed") {
-            Add-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop | Out-Null
         }
         Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop
         Start-Service sshd -ErrorAction Stop
         $rule = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
         if (-not $rule) {
-            New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH SSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
+            New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH SSH Server (sshd)" -Enabled True -Profile Private -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
         } else {
             Set-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -Enabled True -Action Allow
         }
@@ -846,11 +890,8 @@ function Install-AnyDesk {
         $setup = Get-SignedInstaller "https://download.anydesk.com/AnyDesk.exe" "AnyDesk.exe" "AnyDesk Software|philandro Software"
         if ($setup) {
             $target = Join-Path ${env:ProgramFiles(x86)} "AnyDesk"
-            try {
-                Start-Process -FilePath $setup -ArgumentList "--install `"$target`" --start-with-win --create-desktop-icon --silent" -Wait
-            } catch {
-                Write-NcLog "AnyDesk --install: $($_.Exception.Message)"
-            }
+            $code = Invoke-WithTimeout $setup "--install `"$target`" --start-with-win --create-desktop-icon --silent" 300
+            Write-NcLog "AnyDesk --install saiu com codigo $code."
         }
     }
     if (-not (Get-AnyDeskExe)) {

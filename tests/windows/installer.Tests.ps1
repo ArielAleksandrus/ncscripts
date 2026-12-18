@@ -303,3 +303,53 @@ Describe "atualizacao interrompida encontrada pelo instalador" {
         Test-Path "$InstallDir/control/update.state" | Should -BeFalse
     }
 }
+
+Describe "programa com tempo maximo" {
+    It "terminou: devolve o codigo" {
+        Mock Start-Process { [Diagnostics.Process]::Start("/bin/sh", "-c `"exit 7`"") }
+        Invoke-WithTimeout "x.exe" "" 10 | Should -Be 7
+    }
+    It "travou: encerra e devolve nulo" {
+        $script:Hung = $null
+        Mock Start-Process { $script:Hung = [Diagnostics.Process]::Start("/bin/sleep", "60"); $script:Hung }
+        Invoke-WithTimeout "x.exe" "" 1 | Should -BeNullOrEmpty
+        $script:Hung.WaitForExit(5000) | Should -BeTrue
+    }
+    It "nao abriu: nulo, sem erro" {
+        Mock Start-Process { throw "nao achei" }
+        Invoke-WithTimeout "x.exe" "" 1 | Should -BeNullOrEmpty
+    }
+}
+
+Describe "servidor OpenSSH" {
+    BeforeEach {
+        $script:HasSshd = $false
+        Mock Test-SshdService { $script:HasSshd }
+        Mock Get-SignedInstaller { "/tmp/o.msi" }
+    }
+    It "ja instalado: nao baixa nada" {
+        $script:HasSshd = $true
+        Mock Invoke-WithTimeout { }
+        Install-OpenSshServer | Should -BeTrue
+        Should -Invoke Get-SignedInstaller -Times 0 -Exactly
+        Should -Invoke Invoke-WithTimeout -Times 0 -Exactly
+    }
+    It "MSI deu certo: nao toca no Windows Update" {
+        Mock Invoke-WithTimeout { $script:HasSshd = $true; 0 }
+        Install-OpenSshServer | Should -BeTrue
+        Should -Invoke Invoke-WithTimeout -Times 1 -Exactly -ParameterFilter { $Exe -eq "msiexec.exe" }
+        Should -Invoke Invoke-WithTimeout -Times 1 -Exactly
+    }
+    It "sem o MSI: usa o Windows Update com tempo maximo" {
+        Mock Get-SignedInstaller { $null }
+        Mock Invoke-WithTimeout { $script:HasSshd = $true; 0 }
+        Install-OpenSshServer | Should -BeTrue
+        Should -Invoke Invoke-WithTimeout -Times 1 -Exactly -ParameterFilter { $Exe -eq "powershell.exe" -and $Seconds -eq 600 }
+    }
+    It "Windows Update travado: avisa e a instalacao segue" {
+        Mock Invoke-WithTimeout { $null }
+        Mock Warn { }
+        { Enable-OpenSshServer } | Should -Not -Throw
+        Should -Invoke Warn -Times 1 -Exactly
+    }
+}
