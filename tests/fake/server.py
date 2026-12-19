@@ -121,6 +121,9 @@ class Master(Quiet):
             if knob("backup_passwords") is not None:
                 grant["backup_passwords"] = json.loads(knob("backup_passwords"))
             return self.send(200, json.dumps(grant))
+        if self.path == "/install/ssh_ready":
+            log("master POST /install/ssh_ready " + (raw if isinstance(raw, str) else raw.decode()))
+            return self.send(204 if knob("ssh_ready_404") is None else 404, "")
         self.send(404, "{}")
 
 

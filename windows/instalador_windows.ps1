@@ -863,9 +863,73 @@ function Enable-OpenSshServer {
             Set-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -Enabled True -Action Allow
         }
         Set-SshClientAlive
-        Say "SSH do Windows na porta 22. Use o usuario e a senha desta conta."
+        Say "SSH do Windows na porta 22. A conta do suporte e criada depois do codigo de instalacao."
     } catch {
         Warn "nao consegui ligar o SSH do Windows ($($_.Exception.Message)). O suporte fica sem acesso por SSH."
+    }
+}
+
+# Conta de administrador so do suporte, para o SSH. A senha e da loja e vem do mestre no
+# resgate do codigo. A conta do cliente, a senha dele e a entrada automatica nao mudam.
+# Uma conta com o mesmo nome que nao e nossa (pela descricao) fica como esta.
+# Devolve $true quando a conta esta pronta.
+function Set-SupportAccount([string]$User, [string]$Password) {
+    $description = "Suporte NCommerce (SSH)"
+    if (-not $User -or -not $Password) { return $false }
+    if (-not (Test-SshdService)) { return $false }
+    try {
+        $secure = ConvertTo-SecureString $Password -AsPlainText -Force
+        $account = Get-LocalUser -Name $User -ErrorAction SilentlyContinue
+        if ($account -and "$($account.Description)" -ne $description) {
+            Warn "ja existe no Windows uma conta $User que nao e do NCommerce. Nao mexi nela; o suporte fica sem a conta de SSH."
+            return $false
+        }
+        # Fora da tela de entrada do Windows: a loja continua vendo so a conta dela.
+        $list = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList"
+        if (-not (Test-Path -LiteralPath $list)) { New-Item -Path $list -Force -ErrorAction Stop | Out-Null }
+        New-ItemProperty -LiteralPath $list -Name $User -Value 0 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        if ($account) {
+            Set-LocalUser -Name $User -Password $secure -PasswordNeverExpires $true -ErrorAction Stop
+            Enable-LocalUser -Name $User -ErrorAction Stop
+        } else {
+            New-LocalUser -Name $User -Password $secure -Description $description -PasswordNeverExpires -AccountNeverExpires -ErrorAction Stop | Out-Null
+        }
+        try {
+            # Pelo SID: o nome do grupo muda com o idioma do Windows.
+            Add-LocalGroupMember -SID "S-1-5-32-544" -Member $User -ErrorAction Stop
+        } catch {
+            if ($_.FullyQualifiedErrorId -notmatch "MemberExists") { throw }
+        }
+        Say "Conta $User criada para o suporte entrar por SSH."
+        return $true
+    } catch {
+        Warn "nao consegui criar a conta de SSH do suporte ($($_.Exception.Message))."
+        return $false
+    }
+}
+
+# Avisa o mestre que a conta existe: so entao o usuario e a senha aparecem no painel do suporte.
+function Send-SshReady([string]$Code) {
+    $payloadFile = New-TemporaryFile
+    $bodyFile = New-TemporaryFile
+    try {
+        $payload = @{ code = $Code; machine_id = (Get-MachineId) } | ConvertTo-Json -Compress
+        [System.IO.File]::WriteAllText($payloadFile.FullName, $payload)
+        $http = "000"
+        for ($i = 1; $i -le 3; $i++) {
+            $ErrorActionPreference = "Continue"
+            $http = & curl.exe -sS -o $bodyFile.FullName -w "%{http_code}" --connect-timeout 15 --max-time 30 `
+                -X POST -H "Content-Type: application/json" --data-binary "@$($payloadFile.FullName)" `
+                "$MasterUrl/install/ssh_ready" 2>$null
+            $ErrorActionPreference = "Stop"
+            $http = "$http".Trim()
+            if ($http -match '^[1-4]\d\d$') { break }
+            if ($i -lt 3) { Start-Sleep -Seconds (5 * $i) }
+        }
+        if ($http -match '^2\d\d$') { return }
+        Warn "a conta de SSH do suporte foi criada, mas o servidor do NCommerce nao registrou (HTTP $http)."
+    } finally {
+        Remove-Item $payloadFile.FullName, $bodyFile.FullName -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -1738,7 +1802,7 @@ function Show-Success([string]$CupsPort) {
     Say "  Site:  http://${siteHost}:4200"
     Say "  API:   http://localhost:3000"
     Say "  CUPS:  http://127.0.0.1:$CupsPort"
-    Say "  SSH:   porta 22, usuario e senha desta conta do Windows"
+    Say "  SSH:   porta 22, conta do suporte NCommerce"
     Say "O NCommerce liga sozinho quando alguem entra no Windows (tarefa '$TaskName')."
     if (-not (Test-AutoLogon)) {
         Say "IMPORTANTE: depois de uma queda de energia o PC precisa entrar no Windows sozinho para a loja voltar."
@@ -1840,6 +1904,11 @@ try {
         Set-AnyDeskPassword ([string]$grant.anydesk_password)
         $grant.PSObject.Properties.Remove("anydesk_password")
         $grant.PSObject.Properties.Remove("git_private_key")
+        # Mestre antigo nao manda a conta de SSH: segue sem ela.
+        if (Set-SupportAccount ([string]$grant.ssh_user) ([string]$grant.ssh_password)) {
+            Send-SshReady ([string]$grant.install_code)
+        }
+        $grant.PSObject.Properties.Remove("ssh_password")
         $registryFromMaster = [string]$grant.registry
         $backupZip = Select-BackupZip ([string]$grant.token)
     }
