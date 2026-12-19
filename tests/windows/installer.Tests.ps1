@@ -353,3 +353,66 @@ Describe "servidor OpenSSH" {
         Should -Invoke Warn -Times 1 -Exactly
     }
 }
+
+Describe "conta de SSH do suporte" {
+    BeforeEach {
+        # No Linux nao existem as contas locais nem o registro do Windows.
+        function Get-LocalUser { param($Name) }
+        function New-LocalUser { param($Name, $Password, $Description, [switch]$PasswordNeverExpires, [switch]$AccountNeverExpires) }
+        function Set-LocalUser { param($Name, $Password, $PasswordNeverExpires) }
+        function Enable-LocalUser { param($Name) }
+        function Add-LocalGroupMember { param($SID, $Member) }
+        $script:Account = $null
+        Mock Test-SshdService { $true }
+        Mock Get-LocalUser { $script:Account }
+        Mock New-LocalUser { }
+        Mock Set-LocalUser { }
+        Mock Enable-LocalUser { }
+        Mock Add-LocalGroupMember { }
+        Mock New-Item { } -ParameterFilter { "$Path" -like "HKLM:*" }
+        Mock New-ItemProperty { }
+        Mock Warn { }
+    }
+    It "cria a conta de administrador, escondida da tela de entrada" {
+        Set-SupportAccount "ncsuporte" "aB3dE6gH" | Should -BeTrue
+        Should -Invoke New-LocalUser -Times 1 -Exactly -ParameterFilter {
+            $Name -eq "ncsuporte" -and [Net.NetworkCredential]::new("", $Password).Password -ceq "aB3dE6gH"
+        }
+        Should -Invoke Add-LocalGroupMember -Times 1 -Exactly -ParameterFilter { $SID -eq "S-1-5-32-544" -and $Member -eq "ncsuporte" }
+        Should -Invoke New-ItemProperty -Times 1 -Exactly -ParameterFilter { $Name -eq "ncsuporte" -and $Value -eq 0 }
+    }
+    It "reinstalacao: so troca a senha da conta que e nossa, mesmo ja sendo administradora" {
+        $script:Account = [pscustomobject]@{ Name = "ncsuporte"; Description = "Suporte NCommerce (SSH)" }
+        Mock Add-LocalGroupMember { Write-Error "ja e membro" -ErrorId "MemberExists" -ErrorAction Stop }
+        Set-SupportAccount "ncsuporte" "aB3dE6gH" | Should -BeTrue
+        Should -Invoke Set-LocalUser -Times 1 -Exactly
+        Should -Invoke New-LocalUser -Times 0 -Exactly
+    }
+    It "conta do cliente com o mesmo nome: nao mexe" {
+        $script:Account = [pscustomobject]@{ Name = "ncsuporte"; Description = "" }
+        Set-SupportAccount "ncsuporte" "aB3dE6gH" | Should -BeFalse
+        Should -Invoke Set-LocalUser -Times 0 -Exactly
+        Should -Invoke Warn -Times 1 -Exactly
+    }
+    It "mestre antigo (sem senha) ou PC sem SSH: nao cria conta" {
+        Set-SupportAccount "" "" | Should -BeFalse
+        Mock Test-SshdService { $false }
+        Set-SupportAccount "ncsuporte" "aB3dE6gH" | Should -BeFalse
+        Should -Invoke New-LocalUser -Times 0 -Exactly
+    }
+    It "o Windows recusou: avisa e a instalacao segue" {
+        Mock New-LocalUser { throw "politica de senha" }
+        Set-SupportAccount "ncsuporte" "aB3dE6gH" | Should -BeFalse
+        Should -Invoke Warn -Times 1 -Exactly
+    }
+    It "avisa o mestre com o codigo e a maquina, sem a senha" {
+        Reset-Store
+        Send-SshReady "GOODCODE"
+        Get-Calls | Should -Match "master POST /install/ssh_ready .*GOODCODE"
+        Get-Calls | Should -Match ([regex]::Escape((Get-MachineId)))
+        Should -Invoke Warn -Times 0 -Exactly
+        Set-Knob "ssh_ready_404"
+        Send-SshReady "GOODCODE"
+        Should -Invoke Warn -Times 1 -Exactly
+    }
+}

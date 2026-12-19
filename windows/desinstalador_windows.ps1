@@ -59,6 +59,8 @@ if ($env:NCOMMERCE_MYSQL_WAIT_S) { $MysqlWait = [int]$env:NCOMMERCE_MYSQL_WAIT_S
 $TaskNames = @("NCommerce Docker Startup", "NCommerce Instalador Retomar", "NCommerce Aviso Reinicio", "NCommerce Impressoras USB")
 $FirewallRules = @("NCommerce TCP 3000", "NCommerce TCP 4200", "NCommerce LPD 515")
 $ShortcutNames = @("Atualizar NCommerce.lnk", "AnyDesk - Suporte NCommerce.lnk")
+$SupportUser = "ncsuporte"
+$SupportDescription = "Suporte NCommerce (SSH)"
 $KnownRegistries = @("registry.ncommerce.app:5050", "ncommerce.app:5050")
 $VolumeNames = @("mysql_data", "nfce_data", "cups_data", "api_uploads", "api_print", "api_docs", "api_log", "api_backups", "api_env", "web_promos")
 # Store files that live only inside Docker. Need = the backup fails without them.
@@ -82,6 +84,7 @@ $Steps = @(
     @{ Name = "imagens"; Title = "Imagens do NCommerce e login do registry" },
     @{ Name = "firewall"; Title = "Regras do firewall" },
     @{ Name = "atalhos"; Title = "Atalhos" },
+    @{ Name = "conta"; Title = "Conta de SSH do suporte no Windows" },
     @{ Name = "pastas"; Title = "Pastas do NCommerce" }
 )
 
@@ -269,6 +272,16 @@ function Get-PresentFirewallRules {
     return $found
 }
 
+# So a conta que o instalador criou, reconhecida pelo nome e pela descricao.
+function Test-SupportAccount {
+    try {
+        $account = Get-LocalUser -Name $SupportUser -ErrorAction SilentlyContinue
+        return [bool]($account -and "$($account.Description)" -eq $SupportDescription)
+    } catch {
+        return $false
+    }
+}
+
 function Get-PresentShortcuts {
     $desktop = [Environment]::GetFolderPath("Desktop")
     if (-not $desktop) { return @() }
@@ -402,6 +415,9 @@ function Build-Plan([bool]$WithBackup) {
     }
     if (-not (Test-NcStepDone "atalhos")) {
         foreach ($l in (Get-PresentShortcuts)) { Add-PlanItem "atalhos" "Atalho $l" "Remove-Item '$l'" }
+    }
+    if (-not (Test-NcStepDone "conta") -and (Test-SupportAccount)) {
+        Add-PlanItem "conta" "Conta '$SupportUser' do Windows, usada pelo suporte no SSH" "Remove-LocalUser -Name '$SupportUser'"
     }
     if (-not (Test-NcStepDone "pastas")) {
         if (Test-Path -LiteralPath $InstallDir) {
@@ -741,6 +757,19 @@ function Remove-StoreShortcuts {
     }
 }
 
+function Remove-SupportAccount {
+    if (-not (Test-SupportAccount)) { return }
+    try {
+        Remove-LocalUser -Name $SupportUser -ErrorAction Stop
+    } catch {
+        Fail "nao consegui remover a conta '$SupportUser' do Windows ($($_.Exception.Message))."
+    }
+    try {
+        Remove-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList" -Name $SupportUser -ErrorAction SilentlyContinue
+    } catch { }
+    Say "Conta removida: $SupportUser"
+}
+
 function Remove-StoreFolders {
     if (Test-Path -LiteralPath $InstallDir) {
         if (Test-InstallDirSafe) {
@@ -940,7 +969,8 @@ try {
     Invoke-UninstallStep 4 { Remove-StoreImages }
     Invoke-UninstallStep 5 { Remove-StoreFirewallRules }
     Invoke-UninstallStep 6 { Remove-StoreShortcuts }
-    Invoke-UninstallStep 7 { Remove-StoreFolders }
+    Invoke-UninstallStep 7 { Remove-SupportAccount }
+    Invoke-UninstallStep 8 { Remove-StoreFolders }
 
     $backupDir = ""
     if ((Get-NcState "sem_backup") -ne "1") { $backupDir = Get-NcState "backup_pasta" }

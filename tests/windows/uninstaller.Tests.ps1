@@ -83,6 +83,8 @@ BeforeAll {
         # Tarefas e firewall
         foreach ($t in $StoreTasks + @("Outra Tarefa")) { Write-File "/fake/win/tasks/$t" "" }
         foreach ($r in $StoreRules + @("OpenSSH-Server-In-TCP", "Outra regra")) { Write-File "/fake/win/fw/$r" "" }
+        Write-File "/fake/win/users/ncsuporte" "Suporte NCommerce (SSH)"
+        Write-File "/fake/win/users/santosal" ""
         # Docker: a loja (projeto ncommerce) e um projeto de outro programa
         foreach ($s in @("mysql", "redis", "api", "web", "guard")) {
             Write-File "/fake/state/containers/$s" "sha256:$s`n"
@@ -175,6 +177,7 @@ Describe "simular e confirmar" {
         $Out | Should -Match ([regex]::Escape("docker image rm $Reg/ncommerce/api:keep-v0"))
         $Out | Should -Match ([regex]::Escape("docker image rm sha256:webold"))
         $Out | Should -Match ([regex]::Escape("docker logout $Reg"))
+        $Out | Should -Match ([regex]::Escape("Remove-LocalUser -Name 'ncsuporte'"))
         $Out | Should -Match "Atualizar NCommerce.lnk"
         $Out | Should -Match ([regex]::Escape("Remove-Item -Recurse '$Loja'"))
         $Out | Should -Match ([regex]::Escape("Remove-Item -Recurse '$PD/NCommerce'"))
@@ -271,6 +274,8 @@ Describe "desinstalar" {
         Test-Path "/fake/win/tasks/Outra Tarefa" | Should -BeTrue
         Test-Path "/fake/win/fw/Outra regra" | Should -BeTrue
         Test-Path "/fake/win/fw/OpenSSH-Server-In-TCP" | Should -BeTrue
+        Test-Path "/fake/win/users/ncsuporte" | Should -BeFalse
+        Test-Path "/fake/win/users/santosal" | Should -BeTrue
         Test-Path "/fake/state/containers/outro" | Should -BeTrue
         Test-Path "/fake/state/volumes/outro_dados" | Should -BeTrue
         Test-Path "/fake/state/networks/outro_default" | Should -BeTrue
