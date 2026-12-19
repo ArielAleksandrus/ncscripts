@@ -68,8 +68,73 @@ function Get-FreeShareName([string]$PrinterName) {
     return $name
 }
 
+# As impressoras plugadas agora: porta (USB005) e modelo. O Windows guarda filas e portas
+# de impressoras antigas; so o aparelho presente diz qual porta esta viva.
+# $null = este Windows nao respondeu (nesse caso nada e escondido, criado nem movido).
+function Get-ConnectedUsbPrinters {
+    try {
+        $devices = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.InstanceId -match '^USBPRINT\\' })
+    } catch {
+        return $null
+    }
+    $found = @()
+    foreach ($d in $devices) {
+        if ($d.InstanceId -match '^USBPRINT\\([^\\]+)\\.*&(USB\d+)$') {
+            $model = $Matches[1]
+            $port = $Matches[2]
+            $label = "$($d.FriendlyName)".Trim()
+            if (-not $label) { $label = $model }
+            $found += [pscustomobject]@{ Port = $port; Model = $model; Label = $label }
+        }
+    }
+    return , $found
+}
+
+# Fila USB que ainda vale: a que esta sendo excluida fica presa no Windows enquanto tiver
+# trabalho antigo, e nao imprime mais.
+function Get-LiveUsbQueues {
+    return @(Get-Printer | Where-Object { $_.PortName -like "USB*" -and "$($_.PrinterStatus)" -notmatch "PendingDeletion" })
+}
+
+# Impressora plugada sem fila na porta USB dela (o driver da Epson, por exemplo, usa uma porta
+# propria, ESDPRT): cria a fila que o NCommerce usa. O driver Generic / Text Only so repassa.
+# O comentario marca as filas criadas aqui: se a impressora mudar de porta USB, a fila vai
+# junto com o mesmo compartilhamento, e o NCommerce continua imprimindo.
+function Sync-ConnectedQueues($Connected) {
+    if ($null -eq $Connected) { return }
+    $ports = @($Connected | ForEach-Object { $_.Port })
+    foreach ($device in $Connected) {
+        try {
+            $queues = @(Get-LiveUsbQueues)
+            if (@($queues | Where-Object { $_.PortName -eq $device.Port }).Count -gt 0) { continue }
+            $mark = "NCommerce USB: $($device.Model)"
+            $mine = @($queues | Where-Object { $_.Comment -eq $mark })
+            $same = @($Connected | Where-Object { $_.Model -eq $device.Model })
+            # Com duas iguais nao da para saber qual mudou de porta: cria outra fila.
+            if ($mine.Count -eq 1 -and $same.Count -eq 1 -and $ports -notcontains $mine[0].PortName) {
+                Set-Printer -Name $mine[0].Name -PortName $device.Port
+                continue
+            }
+            $driver = "Generic / Text Only"
+            if (-not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) { Add-PrinterDriver -Name $driver }
+            $base = ("$($device.Label)" -replace '[\\,!]', ' ').Trim() + " NCommerce"
+            $taken = @(Get-Printer | ForEach-Object { $_.Name })
+            $name = $base
+            $i = 2
+            while ($taken -contains $name) {
+                $name = "$base $i"
+                $i++
+            }
+            Add-Printer -Name $name -DriverName $driver -PortName $device.Port -Comment $mark
+        } catch {
+            Write-Host "Nao consegui preparar a impressora da porta $($device.Port): $($_.Exception.Message)"
+        }
+    }
+}
+
 function Share-UsbPrinters {
-    $printers = @(Get-Printer | Where-Object { $_.PortName -like "USB*" })
+    Sync-ConnectedQueues (Get-ConnectedUsbPrinters)
+    $printers = @(Get-LiveUsbQueues)
     if (-not $printers) {
         Write-Host "Nenhuma impressora USB instalada no Windows."
         Write-Host "Instale o driver do fabricante, plugue a impressora e rode este script de novo."
@@ -89,15 +154,19 @@ function Share-UsbPrinters {
 # O CUPS do container le esta lista (backend winusb) e mostra cada impressora em
 # "Impressoras locais", com o driver ja escolhido. O chat de suporte le o status
 # para dizer se a impressora USB esta desligada ou com o cabo solto. Uma linha por
-# impressora: compartilhamento<TAB>nome<TAB>driver<TAB>status<TAB>offline<TAB>hora.
+# impressora: compartilhamento<TAB>nome<TAB>driver<TAB>status<TAB>offline<TAB>hora<TAB>conectada.
+# A desconectada (conectada = False) fica na lista para o chat; a tela de instalar nao mostra.
 function Write-PrinterList {
     $hostDir = Join-Path $PSScriptRoot "host"
     New-Item -ItemType Directory -Force -Path $hostDir | Out-Null
     $now = Get-Date -Format o
-    $lines = @(Get-Printer | Where-Object { $_.PortName -like "USB*" -and $_.Shared } |
+    $connected = Get-ConnectedUsbPrinters
+    $ports = @($connected | ForEach-Object { $_.Port })
+    $lines = @(Get-LiveUsbQueues | Where-Object { $_.Shared } |
         ForEach-Object {
             $wmi = Get-CimInstance Win32_Printer -Filter "Name='$($_.Name -replace "'", "''")'" -ErrorAction SilentlyContinue
-            "$($_.ShareName)`t$($_.Name)`t$($_.DriverName)`t$($_.PrinterStatus)`t$([bool]$wmi.WorkOffline)`t$now"
+            $present = ($null -eq $connected) -or ($ports -contains $_.PortName)
+            "$($_.ShareName)`t$($_.Name)`t$($_.DriverName)`t$($_.PrinterStatus)`t$([bool]$wmi.WorkOffline)`t$now`t$present"
         })
     $utf8 = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText((Join-Path $hostDir "usb_printers"), (($lines | ForEach-Object { "$_`n" }) -join ""), $utf8)
@@ -144,12 +213,42 @@ function Invoke-NetCheck {
     }
 }
 
+# Espera o Windows avisar que um aparelho foi plugado ou tirado. $false = acabou o tempo.
+# Plugar gera varios avisos: junta os que chegam nos 3 segundos seguintes.
+function Wait-DeviceChange([int]$Seconds) {
+    $source = "NCommerceUsb"
+    if (-not (Get-EventSubscriber -SourceIdentifier $source -ErrorAction SilentlyContinue)) {
+        # 2 = chegou, 3 = saiu.
+        Register-CimIndicationEvent -Query "SELECT * FROM Win32_DeviceChangeEvent WHERE EventType = 2 OR EventType = 3" -SourceIdentifier $source | Out-Null
+    }
+    if (-not (Wait-Event -SourceIdentifier $source -Timeout $Seconds)) { return $false }
+    Start-Sleep -Seconds 3
+    Get-Event -SourceIdentifier $source -ErrorAction SilentlyContinue | Remove-Event
+    return $true
+}
+
+# Atualiza a lista e fica de olho ate perto do proximo ciclo da tarefa (2 minutos), para a
+# impressora aparecer na tela segundos depois de plugada.
+function Sync-UntilNextCycle([int]$Seconds) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    Share-UsbPrinters | Out-Null
+    Write-PrinterList
+    while ($true) {
+        $left = $Seconds - [int]$watch.Elapsed.TotalSeconds
+        if ($left -lt 1) { return }
+        if (-not (Wait-DeviceChange $left)) { return }
+        Share-UsbPrinters | Out-Null
+        Write-PrinterList
+    }
+}
+
 if ($Sincronizar) {
+    # A tarefa e encerrada aos 2 minutos: o tempo gasto aqui sai do tempo de espera.
+    $start = [System.Diagnostics.Stopwatch]::StartNew()
     try { Update-SyncTaskInterval } catch { }
     try { Invoke-NetCheck } catch { }
     try {
-        Share-UsbPrinters | Out-Null
-        Write-PrinterList
+        Sync-UntilNextCycle ([math]::Max(0, 100 - [int]$start.Elapsed.TotalSeconds))
     } catch {
         exit 1
     }
