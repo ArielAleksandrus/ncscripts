@@ -76,7 +76,15 @@ if exist "%DIR%\anydesk-id.ps1" (
 )
 echo Ligando os programas do NCommerce...
 "%DOCKER%" compose up -d
-exit /b %ERRORLEVEL%
+if errorlevel 1 exit /b 1
+rem As vezes o Docker Desktop liga sem entregar a porta 3000 ao Windows. Espera a
+rem API responder em localhost e, se ela so responde no container, reinicia a api.
+rem O resultado de cada logon fica em logs\porta-3000.log.
+if exist "%DIR%\instalador-lib.ps1" (
+  echo Conferindo se o sistema responde...
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "$InstallDir='%DIR%'; $DockerExe='%DOCKER%'; . '%DIR%\instalador-lib.ps1'; if (Get-Command Repair-NcApiPort -ErrorAction SilentlyContinue) { Repair-NcApiPort | Out-Null }"
+)
+exit /b 0
 
 :pull
 rem "pull" vem do atalho Atualizar NCommerce antigo. A atualizacao de verdade e o

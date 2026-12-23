@@ -753,3 +753,107 @@ function Repair-InterruptedUpdate([string]$Registry) {
     # "up": a versao nova ja estava inteira no computador. Quem chama liga a loja.
     return "Uma atualizacao foi interrompida no meio da troca. Terminando de ligar a versao nova."
 }
+
+# ----------------------------------------------- porta 3000 depois do logon
+
+# A API responde pelo endereco que o navegador deste PC usa? Qualquer resposta
+# HTTP serve, ate um erro 500: o que se testa e a porta do Docker Desktop.
+function Test-NcHostApi {
+    try {
+        $req = [System.Net.WebRequest]::Create("http://localhost:3000/")
+        $req.Proxy = $null
+        $req.Timeout = 5000
+        $req.KeepAlive = $false
+        $res = $req.GetResponse()
+        $res.Close()
+        return $true
+    } catch {
+        $e = $_.Exception
+        while ($e) {
+            if ($e -is [System.Net.WebException] -and $e.Response) {
+                $e.Response.Close()
+                return $true
+            }
+            $e = $e.InnerException
+        }
+        return $false
+    }
+}
+
+# A API responde por dentro do container?
+function Test-NcContainerApi {
+    try {
+        # Em lista: soltos, o PowerShell toma o -o do curl por parametro dele.
+        Invoke-ComposeExecInput "" @("exec", "-T", "api", "curl", "-s", "-o", "/dev/null", "-m", "5", "http://127.0.0.1:3000/") | Out-Null
+    } catch {
+        return $false
+    }
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Restart-NcApi {
+    $ErrorActionPreference = "Continue"
+    Push-Location $InstallDir
+    try {
+        & $DockerExe compose restart api *> $null
+        return ($LASTEXITCODE -eq 0)
+    } finally {
+        Pop-Location
+    }
+}
+
+# Uma linha por logon em logs\porta-3000.log (ficam as 200 ultimas).
+function Write-NcPortLog([string]$Text) {
+    try {
+        $dir = Join-Path $InstallDir "logs"
+        [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+        $file = Join-Path $dir "porta-3000.log"
+        $lines = @()
+        if ([System.IO.File]::Exists($file)) { $lines = @([System.IO.File]::ReadAllLines($file)) }
+        $lines += "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Text
+        $lines = @($lines | Select-Object -Last 200)
+        [System.IO.File]::WriteAllText($file, (($lines -join "`r`n") + "`r`n"), $script:NcUtf8)
+    } catch { }
+}
+
+# As vezes, depois de ligar o PC, o Docker Desktop nao entrega a porta 3000: a
+# API responde dentro do container e o navegador nao chega nela. Reiniciar so o
+# container da api refaz a porta. API ainda subindo (ou parada) nao e reiniciada:
+# disso cuidam a espera e a guarda. Usa $InstallDir e $DockerExe de quem chama.
+function Repair-NcApiPort([int]$WaitSeconds = 300, [int]$PauseSeconds = 5, [int]$MaxRestarts = 2) {
+    $restarts = 0
+    $misses = 0
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt $WaitSeconds) {
+        if (Test-NcHostApi) {
+            if ($restarts -gt 0) {
+                Write-NcPortLog "porta 3000 voltou depois de reiniciar a api ($restarts vez(es))"
+                return "reparada"
+            }
+            Write-NcPortLog "ok"
+            return "ok"
+        }
+        if (Test-NcContainerApi) { $misses++ } else { $misses = 0 }
+        # Tres falhas seguidas com a API de pe: nao e so demora para subir.
+        if ($misses -ge 3) {
+            if ($restarts -ge $MaxRestarts) { break }
+            # Atualizacao ou troca de tipo em andamento: quem esta rodando liga a loja.
+            $lock = Enter-NcLock "Global\NCommerceInstalador"
+            if (-not $lock) { return "ocupado" }
+            try {
+                if (Test-Path -LiteralPath (Join-Path $InstallDir "control\pausa")) { return "ocupado" }
+                Write-Host "O Docker nao entregou a porta do sistema. Reiniciando a API..."
+                Write-NcPortLog "a api responde no container e nao em localhost:3000; reiniciando a api"
+                Restart-NcApi | Out-Null
+            } finally {
+                Exit-NcLock $lock
+            }
+            $restarts++
+            $misses = 0
+            $clock.Restart()
+        }
+        Start-Sleep -Seconds $PauseSeconds
+    }
+    Write-NcPortLog "localhost:3000 sem resposta depois de $restarts reinicio(s) da api"
+    return "falhou"
+}

@@ -66,6 +66,71 @@ Describe "logon com troca de tipo pela metade" {
     }
 }
 
+Describe "resposta da api por dentro do container" {
+    It "chama o curl no container e segue o codigo de saida dele" {
+        $InstallDir = New-TestDir
+        $DockerExe = Join-Path $InstallDir "docker"
+        [IO.File]::WriteAllText($DockerExe, "#!/bin/sh`necho `"`$@`" > '$InstallDir/args'`nexit `$(cat '$InstallDir/rc')`n")
+        & chmod +x $DockerExe
+        [IO.File]::WriteAllText("$InstallDir/rc", "0")
+        Test-NcContainerApi | Should -BeTrue
+        (Get-Content -Raw "$InstallDir/args").Trim() | Should -Be "compose exec -T api curl -s -o /dev/null -m 5 http://127.0.0.1:3000/"
+        [IO.File]::WriteAllText("$InstallDir/rc", "7")
+        Test-NcContainerApi | Should -BeFalse
+    }
+}
+
+Describe "porta 3000 depois do logon" {
+    BeforeEach {
+        $InstallDir = New-TestDir
+        $script:HostAnswers = @()
+        $script:Inside = $true
+        Mock Test-NcHostApi { $a = $script:HostAnswers[0]; $script:HostAnswers = @($script:HostAnswers | Select-Object -Skip 1); return [bool]$a }
+        Mock Test-NcContainerApi { return $script:Inside }
+        Mock Restart-NcApi { return $true }
+        Mock Enter-NcLock { return "trava" }
+        Mock Exit-NcLock { }
+        Mock Write-Host { }
+    }
+    It "porta boa: nao reinicia nada" {
+        $script:HostAnswers = @($false, $true)
+        Repair-NcApiPort -PauseSeconds 0 | Should -Be "ok"
+        Should -Invoke Restart-NcApi -Times 0 -Exactly
+        Get-Content -Raw "$InstallDir/logs/porta-3000.log" | Should -Match "ok"
+    }
+    It "responde so no container: reinicia a api uma vez" {
+        $script:HostAnswers = @($false, $false, $false, $false, $true)
+        Repair-NcApiPort -PauseSeconds 0 | Should -Be "reparada"
+        Should -Invoke Restart-NcApi -Times 1 -Exactly
+        Get-Content -Raw "$InstallDir/logs/porta-3000.log" | Should -Match "voltou depois de reiniciar"
+    }
+    It "api ainda subindo: espera, sem reiniciar" {
+        $script:Inside = $false
+        Repair-NcApiPort -WaitSeconds 1 -PauseSeconds 0 | Should -Be "falhou"
+        Should -Invoke Restart-NcApi -Times 0 -Exactly
+    }
+    It "nao reinicia sem parar" {
+        Repair-NcApiPort -PauseSeconds 0 | Should -Be "falhou"
+        Should -Invoke Restart-NcApi -Times 2 -Exactly
+    }
+    It "atualizacao rodando: nao mexe" {
+        Mock Enter-NcLock { return $null }
+        Repair-NcApiPort -PauseSeconds 0 | Should -Be "ocupado"
+        Should -Invoke Restart-NcApi -Times 0 -Exactly
+    }
+    It "troca de tipo em andamento: nao mexe" {
+        [IO.Directory]::CreateDirectory("$InstallDir/control") | Out-Null
+        [IO.File]::WriteAllText((Join-Path $InstallDir "control\pausa"), "")
+        Repair-NcApiPort -PauseSeconds 0 | Should -Be "ocupado"
+        Should -Invoke Restart-NcApi -Times 0 -Exactly
+    }
+    It "o .bat do logon confere a porta depois de ligar a loja" {
+        $bat = Get-Content -Raw (Join-Path $PSScriptRoot "../../windows/ncommerce-docker-startup.bat")
+        $bat.IndexOf("Repair-NcApiPort") | Should -BeGreaterThan $bat.IndexOf("Ligando os programas do NCommerce")
+        $bat.IndexOf("Repair-NcApiPort") | Should -BeLessThan $bat.IndexOf("`n:pull")
+    }
+}
+
 Describe "escrita atomica" {
     It "grava, troca e guarda o anterior em .bak" {
         $d = New-TestDir
